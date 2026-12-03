@@ -1,6 +1,6 @@
 import copy
-from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 from quoridor.graph import Graph
 from quoridor.astar import astar
@@ -50,7 +50,14 @@ class Quoridor:
 
         self._wait_flag: bool = False
 
+        self._history: list[tuple[Any, ...]] = []
+
+        # How many times each position has occurred (for repetition detection)
+        self._position_counts: dict[tuple[Any, ...], int] = {}
+
         self._current_legal_moves: list[Vec2] = self._get_legal_moves(self._turn)
+
+        self._count_position(1)
 
     def _init_graph(self):
         neighbors = [(1, 0), (0, 1)]
@@ -122,11 +129,43 @@ class Quoridor:
 
         return legal_moves
 
+    def position_key(self) -> tuple[Any, ...]:
+        return (
+            tuple((p.x, p.y) for p in self.player_positions),
+            tuple(sorted((w.x, w.y) for w in self.horizontal_walls)),
+            tuple(sorted((w.x, w.y) for w in self.vertical_walls)),
+            self._turn,
+        )
+
+    def _count_position(self, delta: int):
+        key = self.position_key()
+        self._position_counts[key] = self._position_counts.get(key, 0) + delta
+
+    def position_repetitions(self) -> int:
+        """How many times the current position has occurred (1 = first time)."""
+        return self._position_counts.get(self.position_key(), 0)
+
+    def _update_turn(self):
+        self._turn = not self._turn
+        self._current_legal_moves = self._get_legal_moves(self._turn) 
+
     def get_state(self) -> Result:
         return self._state
 
     def get_dim(self) -> Vec2:
         return self._dim
+
+    def get_turn(self) -> int:
+        return int(self._turn)
+
+    def get_goal(self, player_i: int) -> int:
+        return self._goals[player_i]
+
+    def get_walls_left(self, player_i: int) -> int:
+        return self._walls[player_i]
+
+    def legal_moves_view(self) -> list[Vec2]:
+        return list(self._current_legal_moves)
 
     def get_current_legal_moves(self) -> list[Vec2]:
         return copy.deepcopy(self._current_legal_moves)
@@ -153,7 +192,10 @@ class Quoridor:
 
         self._walls[player_i] = self._walls[player_i] - 1 
 
-        self._turn = not self._turn
+        self._history.append(("wall", anchor, horizontal))
+
+        self._update_turn()
+        self._count_position(1)
 
         return True
 
@@ -163,6 +205,8 @@ class Quoridor:
         if self._state != Result.PLAYING or legal_move_i < 0 or legal_move_i >= len(self._current_legal_moves):
             return False
 
+        self._history.append(("move", self.player_positions[player_i], self._state))
+
         self.player_positions[player_i] = self._current_legal_moves[legal_move_i]
 
         if self.player_positions[player_i].y == self._goals[player_i]:
@@ -171,10 +215,29 @@ class Quoridor:
             elif self._turn == self._BLACK:
                 self._state = Result.BLACK
 
-        self._turn = not self._turn
-
-        self._current_legal_moves = self._get_legal_moves(self._turn)
+        self._update_turn()
+        self._count_position(1)
 
         return True
 
+    def undo(self) -> bool:
+        if not self._history:
+            return False
 
+        self._count_position(-1)
+        action = self._history.pop()
+        player_i = int(not self._turn)
+
+        if action[0] == "move":
+            _, prev_pos, prev_state = action
+            self.player_positions[player_i] = prev_pos
+            self._state = prev_state
+        else:
+            _, anchor, horizontal = action
+            for a, b in self._wall_edges(anchor, horizontal):
+                _ = self.graph.set_edge(a, b, True)
+            (self.horizontal_walls if horizontal else self.vertical_walls).remove(anchor)
+            self._walls[player_i] += 1
+
+        self._update_turn()
+        return True
