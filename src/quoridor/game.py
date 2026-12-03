@@ -17,6 +17,11 @@ def lateral_movements(vec: Vec2) -> list[Vec2]:
         return [Vec2(1, 0), Vec2(-1, 0)]
 
 
+def _edge_key(a: Vec2, b: Vec2) -> tuple[tuple[int, int], tuple[int, int]]:
+    ka, kb = (a.x, a.y), (b.x, b.y)
+    return (ka, kb) if ka <= kb else (kb, ka)
+
+
 class Result(Enum):
     PLAYING = 0,
     WHITE = 1,
@@ -52,7 +57,6 @@ class Quoridor:
 
         self._history: list[tuple[Any, ...]] = []
 
-        # How many times each position has occurred (for repetition detection)
         self._position_counts: dict[tuple[Any, ...], int] = {}
 
         self._current_legal_moves: list[Vec2] = self._get_legal_moves(self._turn)
@@ -97,7 +101,7 @@ class Quoridor:
         return Vec2(anchor.x, anchor.y - 1) in self.vertical_walls or Vec2(anchor.x, anchor.y + 1) in self.vertical_walls
 
     def _all_players_have_path(self) -> bool:
-        return all(astar(self.graph, pos, goal) is not None for pos, goal in zip(self.player_positions, self._goals))
+        return all(self.graph.distance_to_row(pos, goal) is not None for pos, goal in zip(self.player_positions, self._goals))
 
 
     def _get_legal_moves(self, player: bool) -> list[Vec2]:
@@ -161,6 +165,10 @@ class Quoridor:
     def get_goal(self, player_i: int) -> int:
         return self._goals[player_i]
 
+    def get_ply(self) -> int:
+        """Number of actions played so far."""
+        return len(self._history)
+
     def get_walls_left(self, player_i: int) -> int:
         return self._walls[player_i]
 
@@ -172,6 +180,39 @@ class Quoridor:
 
     def in_bounds(self, cell: Vec2) -> bool:
         return 0 <= cell.x < self._dim.x and 0 <= cell.y < self._dim.y
+
+    def legal_walls(self) -> list[tuple[Vec2, bool]]:
+        player_i = int(self._turn)
+        if self._state != Result.PLAYING or self._walls[player_i] <= 0:
+            return []
+
+        path_edges: set[tuple[tuple[int, int], tuple[int, int]]] = set()
+        for pos, goal in zip(self.player_positions, self._goals):
+            path = astar(self.graph, pos, goal) or []
+            for a, b in zip(path, path[1:]):
+                path_edges.add(_edge_key(a, b))
+
+        legal: list[tuple[Vec2, bool]] = []
+        for y in range(1, self._dim.y):
+            for x in range(1, self._dim.x):
+                for horizontal in (True, False):
+                    anchor = Vec2(x, y)
+                    if self._wall_conflicts(anchor, horizontal):
+                        continue
+
+                    edges = self._wall_edges(anchor, horizontal)
+                    if any(_edge_key(a, b) in path_edges for a, b in edges):
+                        for a, b in edges:
+                            _ = self.graph.set_edge(a, b, False)
+                        ok = self._all_players_have_path()
+                        for a, b in edges:
+                            _ = self.graph.set_edge(a, b, True)
+                        if not ok:
+                            continue
+
+                    legal.append((anchor, horizontal))
+
+        return legal
 
     def place_wall(self, anchor: Vec2, horizontal: bool) -> bool:
         player_i = int(self._turn)

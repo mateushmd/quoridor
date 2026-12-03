@@ -45,8 +45,8 @@ def shortest_path(game: Quoridor, player_i: int) -> list[Vec2] | None:
 
 
 def distance(game: Quoridor, player_i: int) -> int:
-    path = shortest_path(game, player_i)
-    return len(path) - 1 if path is not None else 1_000
+    d = game.graph.distance_to_row(game.player_positions[player_i], game.get_goal(player_i))
+    return d if d is not None else 1_000
 
 
 def evaluate(game: Quoridor, me: int, ply: int) -> float:

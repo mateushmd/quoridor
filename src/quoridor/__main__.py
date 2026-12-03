@@ -1,11 +1,15 @@
+import argparse
 import multiprocessing
+import os
+import sys
 from multiprocessing.pool import AsyncResult, Pool
 
 import pygame
 from pygame.typing import Point
 
-from quoridor.game import Quoridor, Result
 from quoridor import ai
+from quoridor.game import Quoridor, Result
+from quoridor.players import AI_KINDS, KINDS, MatchTask, PlayerSpec, choose_action, play_specs
 from quoridor.vec2 import Vec2
 
 CELLS_PER_ROW: int = 9
@@ -13,12 +17,9 @@ TILE_SIZE: int = 64
 BOARD_SIZE: int = TILE_SIZE * CELLS_PER_ROW
 PLAYER_SIZE: int = 32
 
-AI: bool = True
-HUMAN: bool = False
+DEFAULT_MODEL = os.path.join("models", "ppo", "best.zip")
 
-AI_DEPTH: int = 4
-
-PLAYERS: list[bool] = [HUMAN, AI]
+PLAYERS: list[PlayerSpec] = [PlayerSpec("human"), PlayerSpec("minimax")]
 
 screen: pygame.Surface | None = None
 game = Quoridor()
@@ -30,16 +31,132 @@ wait_flag: bool = False
 origin_mouse_right: None | Vec2 = None
 
 running = True
+announced_result = False
 
-def main():
-    global screen, ai_pool
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+
+    g = p.add_argument_group("players (1 = white/red, moves first; 2 = black/blue)")
+    for kind in KINDS:
+        g.add_argument(f"--{kind}", action="append", type=int, choices=[1, 2], metavar="N",
+                       help=f"player N is {kind}")
+
+    g = p.add_argument_group("AI settings (--X1/--X2 override for one player)")
+    g.add_argument("--depth", type=int, default=3, help="minimax search depth (default: %(default)s)")
+    g.add_argument("--depth1", type=int)
+    g.add_argument("--depth2", type=int)
+    g.add_argument("--model", default=DEFAULT_MODEL, help="PPO model .zip (default: %(default)s)")
+    g.add_argument("--model1")
+    g.add_argument("--model2")
+    g.add_argument("--stochastic", action="store_true", help="PPO samples its moves instead of taking the best one")
+
+    g = p.add_argument_group("headless matches (no window)")
+    g.add_argument("--headless", action="store_true", help="play --games games without a window and print stats")
+    g.add_argument("--games", type=int, default=10)
+    g.add_argument("--swap", action="store_true", help="players swap colors every other game")
+    g.add_argument("--jobs", type=int, default=1, help="games played in parallel (move times get less accurate)")
+    g.add_argument("--max-plies", type=int, default=200, help="a game with more plies counts as a draw")
+    g.add_argument("--opening-plies", type=int, default=0,
+                   help="start each game with N random pawn moves, so deterministic players vary")
+
+    return p.parse_args(argv)
+
+
+def build_players(args: argparse.Namespace, parser_error) -> list[PlayerSpec]:
+    seats: list[str | None] = [None, None]
+    for kind in KINDS:
+        for n in getattr(args, kind) or []:
+            if seats[n - 1] is not None:
+                parser_error(f"player {n} is given twice (--{seats[n - 1]}={n} and --{kind}={n})")
+            seats[n - 1] = kind
+
+    if seats == [None, None]:
+        seats = ["human", "minimax"]
+    seats = [s or "human" for s in seats]
+
+    players: list[PlayerSpec] = []
+    for i, kind in enumerate(seats):
+        n = i + 1
+        depth = getattr(args, f"depth{n}") or args.depth
+        model = getattr(args, f"model{n}") or args.model
+        if kind == "ppo" and not os.path.isfile(model):
+            parser_error(f"PPO model '{model}' not found; train one with 'python -m quoridor.train' "
+                         f"or pass --model PATH")
+        players.append(PlayerSpec(
+            kind,
+            depth=depth,
+            model=model if kind == "ppo" else None,
+            deterministic=not args.stochastic,
+        ))
+    return players
+
+def run_headless(players: list[PlayerSpec], args: argparse.Namespace) -> None:
+    names = [f"P1 {players[0].label()}", f"P2 {players[1].label()}"]
+    tasks = []
+    for i in range(args.games):
+        swapped = args.swap and i % 2 == 1
+        specs = players[::-1] if swapped else players
+        tasks.append(MatchTask((specs[0], specs[1]), args.max_plies, args.opening_plies, seed=i))
+
+    if args.jobs > 1:
+        with multiprocessing.Pool(args.jobs) as pool:
+            records = pool.map(play_specs, tasks)
+    else:
+        records = [play_specs(t) for t in tasks]
+
+    wins = [0, 0]
+    draws = 0
+    think = [0.0, 0.0]
+    moves = [0, 0]
+    plies = 0
+    for i, rec in enumerate(records):
+        swapped = args.swap and i % 2 == 1
+        seat_of = (lambda color: 1 - color) if swapped else (lambda color: color)  # color -> P index
+        if rec.winner is None:
+            draws += 1
+            result = "draw (max plies)"
+        else:
+            wins[seat_of(rec.winner)] += 1
+            result = f"{names[seat_of(rec.winner)]} wins"
+        for color in (0, 1):
+            think[seat_of(color)] += rec.think_time[color]
+            moves[seat_of(color)] += rec.moves[color]
+        plies += rec.plies
+        white = names[seat_of(0)]
+        print(f"game {i + 1:3d}: white={white:<30} {result:<35} ({rec.plies} plies)")
+
+    n = len(records)
+    print()
+    for p in (0, 1):
+        avg = think[p] / moves[p] if moves[p] else 0.0
+        print(f"{names[p]:<32} wins {wins[p]:3d}/{n} ({wins[p] / n:.0%})   avg {avg * 1000:.1f} ms/move")
+    print(f"{'draws':<32}      {draws:3d}/{n}")
+    print(f"{'average game length':<32}      {plies / n:.1f} plies")
+
+def caption(extra: str = "") -> str:
+    base = f"Quoridor - red: {PLAYERS[0].label()} vs blue: {PLAYERS[1].label()}"
+    return f"{base} - {extra}" if extra else base
+
+
+def main(argv: list[str] | None = None):
+    global screen, ai_pool, PLAYERS
+
+    parser_args = parse_args(argv)
+    PLAYERS = build_players(parser_args, lambda msg: sys.exit(f"error: {msg}"))
+
+    if parser_args.headless:
+        if any(p.kind == "human" for p in PLAYERS):
+            sys.exit("error: --headless needs two AI players, e.g. --minimax=1 --ppo=2")
+        run_headless(PLAYERS, parser_args)
+        return
 
     _ = pygame.init()
     screen = pygame.display.set_mode((BOARD_SIZE, BOARD_SIZE))
-    pygame.display.set_caption("Quoridor")
+    pygame.display.set_caption(caption())
     clock = pygame.time.Clock()
 
-    ai_pool = multiprocessing.Pool(processes=1)
+    if any(p.kind in AI_KINDS for p in PLAYERS):
+        ai_pool = multiprocessing.Pool(processes=1)
 
     try:
         while running:
@@ -47,7 +164,8 @@ def main():
             render()
             _dt = clock.tick(60) / 1000
     finally:
-        ai_pool.terminate()
+        if ai_pool is not None:
+            ai_pool.terminate()
         pygame.quit()
 
 def update_ai() -> None:
@@ -55,8 +173,8 @@ def update_ai() -> None:
 
     if ai_job is None:
         assert ai_pool is not None
-        ai_job = ai_pool.apply_async(ai.best_action, (game, AI_DEPTH))
-        pygame.display.set_caption("Quoridor - AI thinking...")
+        ai_job = ai_pool.apply_async(choose_action, (PLAYERS[game.get_turn()], game))
+        pygame.display.set_caption(caption("AI thinking..."))
         return
 
     if not ai_job.ready():
@@ -64,19 +182,26 @@ def update_ai() -> None:
 
     action = ai_job.get()
     ai_job = None
-    pygame.display.set_caption("Quoridor")
-    if action is not None:
-        print(f'AI: {action}')
-        _ = ai.apply_action(game, action)
+    pygame.display.set_caption(caption())
+    print(f'P{game.get_turn() + 1} {PLAYERS[game.get_turn()].label()}: {action}')
+    _ = ai.apply_action(game, action)
 
 def update():
-    global running, wait_flag, origin_mouse_right
+    global running, wait_flag, origin_mouse_right, announced_result
 
     for event in pygame.event.get():
         if event.type == pygame.QUIT:
             running = False
 
-    if PLAYERS[game.get_turn()] == AI and game.get_state() == Result.PLAYING:
+    if game.get_state() != Result.PLAYING:
+        if not announced_result:
+            announced_result = True
+            winner = "WHITE (red)" if game.get_state() == Result.WHITE else "BLACK (blue)"
+            print(f"{winner} WON!")
+            pygame.display.set_caption(caption(f"{winner} won"))
+        return
+
+    if PLAYERS[game.get_turn()].kind != "human":
         update_ai()
         return
 
@@ -103,11 +228,6 @@ def update():
         if wall is not None:
             _ = game.place_wall(*wall)
         origin_mouse_right = None
-
-    if game.get_state() == Result.WHITE:
-        print("WHITE WON!")
-    elif game.get_state() == Result.BLACK:
-        print("BLACK WON!")
 
 def render():
     assert screen is not None
@@ -145,7 +265,7 @@ def wall_from_drag(game: Quoridor, a: Vec2, b: Vec2) -> tuple[Vec2, bool] | None
         return Vec2(max(a.x, b.x), min(a.y + 1, game.get_dim().y - 1)), True
 
     return Vec2(min(a.x + 1, game.get_dim().x - 1), max(a.y, b.y)), False
-    
+
 
 if __name__ == "__main__":
     main()

@@ -34,6 +34,47 @@ class Graph:
     def _check_dif(self, diff: Vec2) -> bool:
         return (diff.x == 0 and diff.y == 0) or (abs(diff.x) > 1 or abs(diff.y) > 1)
 
+    def distance_to_row(self, start: Vec2, target_y: int) -> int | None:
+        if start.y == target_y:
+            return 0
+        bits = self._bit_map
+        w = self._dim.x
+        seen = {(start.x, start.y)}
+        frontier = [(start.x, start.y)]
+        dist = 0
+        while frontier:
+            dist += 1
+            nxt: list[tuple[int, int]] = []
+            for x, y in frontier:
+                b = bits[y][x]
+                for shift, nx, ny in ((0, x + 1, y), (2, x, y - 1), (4, x - 1, y), (6, x, y + 1)):
+                    if b >> shift & 1 and (nx, ny) not in seen:
+                        if ny == target_y:
+                            return dist
+                        seen.add((nx, ny))
+                        nxt.append((nx, ny))
+            frontier = nxt
+        return None
+
+    def distance_map(self, target_y: int) -> list[list[int]]:
+        bits = self._bit_map
+        dist = [[-1] * self._dim.x for _ in range(self._dim.y)]
+        frontier = [(x, target_y) for x in range(self._dim.x)]
+        for x, y in frontier:
+            dist[y][x] = 0
+        d = 0
+        while frontier:
+            d += 1
+            nxt: list[tuple[int, int]] = []
+            for x, y in frontier:
+                b = bits[y][x]
+                for shift, nx, ny in ((0, x + 1, y), (2, x, y - 1), (4, x - 1, y), (6, x, y + 1)):
+                    if b >> shift & 1 and dist[ny][nx] < 0:
+                        dist[ny][nx] = d
+                        nxt.append((nx, ny))
+            frontier = nxt
+        return dist
+
     def dim(self) -> Vec2:
         return self._dim
 
