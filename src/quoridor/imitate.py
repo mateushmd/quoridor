@@ -74,15 +74,17 @@ def cmd_collect(args: argparse.Namespace) -> None:
     chunk = 10
     tasks = [(args.seed * 1_000_003 + i, min(chunk, args.games - i), args.depth, args.opening_plies,
               args.epsilon, args.max_plies, args.gamma) for i in range(0, args.games, chunk)]
+    from tqdm import tqdm
+
     parts: list[dict[str, np.ndarray]] = []
-    start = time.time()
-    with multiprocessing.Pool(args.jobs) as pool:
-        for done, part in enumerate(pool.imap_unordered(collect_games, tasks), 1):
+    positions = 0
+    print(f"starting {args.jobs} workers...", flush=True)
+    with multiprocessing.Pool(args.jobs) as pool, tqdm(total=args.games, unit="game", smoothing=0.05) as bar:
+        for part in pool.imap_unordered(collect_games, tasks, chunksize=1):
             parts.append(part)
-            if done % max(1, len(tasks) // 20) == 0 or done == len(tasks):
-                n = sum(len(p["action"]) for p in parts)
-                print(f"{min(done * chunk, args.games)}/{args.games} games, {n} positions, "
-                      f"{time.time() - start:.0f}s", flush=True)
+            positions += len(part["action"])
+            bar.update(min(chunk, args.games - bar.n))
+            bar.set_postfix(positions=positions)
 
     data = {k: np.concatenate([p[k] for p in parts]) for k in parts[0]}
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
@@ -146,11 +148,13 @@ def cmd_pretrain(args: argparse.Namespace) -> None:
 
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     best_acc = -1.0
+    from tqdm import tqdm
+
     for epoch in range(1, args.epochs + 1):
         perm = rng.permutation(train_idx)
         total = 0.0
         start = time.time()
-        for i in range(0, len(perm), args.batch_size):
+        for i in tqdm(range(0, len(perm), args.batch_size), desc=f"epoch {epoch}/{args.epochs}", unit="batch", leave=False):
             o, m, a, z = batch(perm[i:i + args.batch_size])
             v, log_prob, _ = policy.evaluate_actions(o, a, action_masks=m.numpy())
             loss = -log_prob.mean() + args.vf_coef * ((v.squeeze(-1) - z) ** 2).mean()
