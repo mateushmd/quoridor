@@ -50,7 +50,6 @@ def distance(game: Quoridor, player_i: int) -> int:
 
 
 def evaluate(game: Quoridor, me: int, ply: int) -> float:
-    """Heuristic score of the position from `me`'s point of view."""
     state = game.get_state()
     if state != Result.PLAYING:
         winner = 0 if state == Result.WHITE else 1

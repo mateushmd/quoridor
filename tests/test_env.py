@@ -5,8 +5,9 @@ import numpy as np
 
 from quoridor import ai
 from quoridor.env import (
-    MAX_DIST, N_PAWN, OBS_SIZE, PLANES_SHAPE, QuoridorEnv, decode_action, encode_planes,
-    legal_action_mask, random_action, wall_to_index,
+    MAX_DIST, MAX_WALL_EFFECT, N_PAWN, OBS_SIZE, PLANES_SHAPE, WALLS_SHAPE, QuoridorEnv,
+    decode_action, encode_action, encode_planes, encode_wall_planes, legal_action_mask,
+    random_action, wall_to_index,
 )
 from quoridor.game import Quoridor, Result
 from quoridor.vec2 import Vec2
@@ -74,11 +75,10 @@ class TestPlanes(unittest.TestCase):
                 for k, who in enumerate((p, 1 - p)):
                     pos = game.player_positions[who]
                     y = pos.y if p == 0 else 8 - pos.y
-                    self.assertEqual(obs[k, y, pos.x], 1.0)      # pawn plane
+                    self.assertEqual(obs[k, y, pos.x], 1.0)
                     self.assertEqual(obs[k].sum(), 1.0)
                     expected = min(ai.distance(game, who), MAX_DIST) / MAX_DIST
                     self.assertAlmostEqual(float(obs[4 + k, y, pos.x]), expected, places=6)
-                # my goal row is always row 8 (distance 0) in my own frame
                 self.assertTrue((obs[4, 8] == 0).all())
                 walls = len(game.horizontal_walls) + len(game.vertical_walls)
                 self.assertEqual(obs[2:4].sum(), walls)
@@ -88,13 +88,57 @@ class TestPlanes(unittest.TestCase):
         np.testing.assert_array_equal(encode_planes(game, 0), encode_planes(game, 1))
 
 
+class TestWallEffects(unittest.TestCase):
+    def test_wall_effects_match_placing_the_wall(self):
+        for game in random_positions(8, 50, seed=4):
+            walls = game.legal_walls()
+            for p in (0, 1):
+                before = ai.distance(game, p)
+                for (anchor, h), effect in zip(walls, game.wall_effects(walls, p)):
+                    for a, b in game._wall_edges(anchor, h):
+                        game.graph.set_edge(a, b, False)
+                    after = ai.distance(game, p)
+                    for a, b in game._wall_edges(anchor, h):
+                        game.graph.set_edge(a, b, True)
+                    self.assertEqual(effect, after - before, (anchor, h, p))
+
+    def test_wall_planes_match_effects_for_both_colors(self):
+        for game in random_positions(8, 50, seed=5):
+            p = game.get_turn()
+            obs = encode_wall_planes(game, p)
+            self.assertEqual(obs.shape, WALLS_SHAPE)
+            np.testing.assert_array_equal(obs[:8], encode_planes(game, p))
+            walls = game.legal_walls()
+            for (anchor, h), d_opp, d_me in zip(walls, game.wall_effects(walls, 1 - p), game.wall_effects(walls, p)):
+                k = wall_to_index(anchor, h, p) - N_PAWN
+                row, col, plane = (k % 64) // 8, k % 8, 0 if h else 1
+                self.assertAlmostEqual(float(obs[8 + plane, row, col]), min(d_opp, MAX_WALL_EFFECT) / MAX_WALL_EFFECT, places=6)
+                self.assertAlmostEqual(float(obs[10 + plane, row, col]), min(d_me, MAX_WALL_EFFECT) / MAX_WALL_EFFECT, places=6)
+
+    def test_encode_action_inverts_decode(self):
+        for game in random_positions(10, 60, seed=6):
+            for index in np.flatnonzero(legal_action_mask(game)):
+                self.assertEqual(encode_action(game, decode_action(game, int(index))), index)
+            action = ai.best_action(game, 1)
+            self.assertTrue(legal_action_mask(game)[encode_action(game, action)])
+
+
 class TestEnv(unittest.TestCase):
     def test_sb3_env_checker(self):
         from stable_baselines3.common.env_checker import check_env
-        for mode, shape in (("planes", PLANES_SHAPE), ("flat", (OBS_SIZE,))):
+        for mode, shape in (("walls", WALLS_SHAPE), ("planes", PLANES_SHAPE), ("flat", (OBS_SIZE,))):
             env = QuoridorEnv(opponents="random", seed=0, obs_mode=mode)
             self.assertEqual(env.observation_space.shape, shape)
             check_env(env, warn=True)
+
+    def test_openings_and_opponent_switch(self):
+        env = QuoridorEnv(opponents="greedy", seed=1, opening_plies=6)
+        for _ in range(5):
+            _, _ = env.reset()
+            self.assertEqual(env.game.get_turn(), env.agent)
+        env.set_opponents("minimax1")
+        _, info = env.reset()
+        self.assertEqual(info["opponent"], "minimax1")
 
     def test_episodes_finish(self):
         env = QuoridorEnv(opponents="greedy:1,random:1", seed=0)

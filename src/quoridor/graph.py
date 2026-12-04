@@ -57,9 +57,12 @@ class Graph:
         return None
 
     def distance_map(self, target_y: int) -> list[list[int]]:
+        return self.bfs_distances([(x, target_y) for x in range(self._dim.x)])
+
+    def bfs_distances(self, sources: list[tuple[int, int]]) -> list[list[int]]:
         bits = self._bit_map
         dist = [[-1] * self._dim.x for _ in range(self._dim.y)]
-        frontier = [(x, target_y) for x in range(self._dim.x)]
+        frontier = list(sources)
         for x, y in frontier:
             dist[y][x] = 0
         d = 0

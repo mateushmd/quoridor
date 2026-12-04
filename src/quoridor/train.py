@@ -13,6 +13,18 @@ def _limit_torch_threads() -> None:
     torch.set_num_threads(1)
 
 
+def policy_kwargs_for(obs: str, cnn_channels: int = 32, cnn_blocks: int = 2, net_arch: str | None = None) -> dict:
+    if obs == "flat":
+        return {"net_arch": [int(x) for x in (net_arch or "256,256").split(",")]}
+    from quoridor.nets import QuoridorCNN
+    hidden = [int(x) for x in (net_arch or "256").split(",")]
+    return {
+        "features_extractor_class": QuoridorCNN,
+        "features_extractor_kwargs": {"channels": cnn_channels, "blocks": cnn_blocks},
+        "net_arch": {"pi": hidden, "vf": hidden},
+    }
+
+
 def make_env(rank: int, args: argparse.Namespace, snapshot_dir: str):
     _limit_torch_threads()
 
@@ -26,6 +38,7 @@ def make_env(rank: int, args: argparse.Namespace, snapshot_dir: str):
         seed=args.seed + rank,
         obs_mode=args.obs,
         scripted_epsilon=args.scripted_epsilon,
+        opening_plies=args.opening_plies,
     )
 
 
@@ -37,23 +50,33 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--envs", type=int, default=min(6, os.cpu_count() or 1),
                    help="parallel environments (processes); also used for parallel evaluation")
     p.add_argument("--resume", metavar="ZIP", help="continue training from a saved model")
+    p.add_argument("--init-policy", metavar="ZIP",
+                   help="start a new run from these network weights (e.g. the imitation model from "
+                        "'python -m quoridor.imitate pretrain'); architecture flags must match")
     p.add_argument("--seed", type=int, default=0)
 
     g = p.add_argument_group("environment")
-    g.add_argument("--opponents", default="self:0.4,greedy:0.2,minimax1:0.2,minimax2:0.2",
+    g.add_argument("--opponents", default="self:0.3,greedy:0.1,minimax1:0.2,minimax2:0.4",
                    help="weighted opponent mix: self, greedy, random, minimaxN (default: %(default)s)")
     g.add_argument("--latest-snapshot-prob", type=float, default=0.5,
                    help="self-play: chance to face the newest snapshot rather than an older one")
-    g.add_argument("--scripted-epsilon", type=float, default=0.1,
-                   help="chance greedy/minimax opponents play a random move (prevents memorising one line)")
+    g.add_argument("--scripted-epsilon", type=float, default=0.0,
+                   help="chance greedy/minimax opponents play a random move. Run 2 used 0.1, which let PPO "
+                        "win through blunders; variety now comes from --opening-plies")
+    g.add_argument("--opening-plies", type=int, default=6,
+                   help="each training game starts with 0..N random pawn moves, for variety")
+    g.add_argument("--curriculum-threshold", type=float, default=0.5,
+                   help="when the training win rate vs the deepest minimaxN in the mix reaches this, "
+                        "minimax(N+1) is added with the same weight (0 = off)")
+    g.add_argument("--curriculum-max-depth", type=int, default=3)
     g.add_argument("--shaping", type=float, default=0.05,
                    help="reward per step gained in (opponent path - own path); 0 = only win/loss")
     g.add_argument("--max-plies", type=int, default=200, help="truncate games after this many plies")
 
     g = p.add_argument_group("network")
-    g.add_argument("--obs", choices=["planes", "flat"], default="planes",
-                   help="planes = board-shaped input + CNN (default); flat = run 1 format + MLP. "
-                        "Ignored with --resume (taken from the model)")
+    g.add_argument("--obs", choices=["walls", "planes", "flat"], default="walls",
+                   help="walls = board planes + wall-effect planes + CNN (default, run 3); planes = run 2; "
+                        "flat = run 1 (MLP). Ignored with --resume (taken from the model)")
     g.add_argument("--cnn-channels", type=int, default=32)
     g.add_argument("--cnn-blocks", type=int, default=2, help="residual blocks in the CNN")
     g.add_argument("--net-arch", default=None,
@@ -92,16 +115,16 @@ def main() -> None:
     from stable_baselines3.common.utils import get_linear_fn
     from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecMonitor
 
-    from quoridor.env import OBS_SIZE, parse_opponents
-    from quoridor.nets import QuoridorCNN
+    from quoridor.env import OBS_SHAPES, parse_opponents
     from quoridor.players import MatchTask, PlayerSpec, play_specs
 
-    _ = parse_opponents(args.opponents)  # fail early on typos
+    _ = parse_opponents(args.opponents)
     eval_opponents = [o.strip() for o in args.eval_opponents.split(",") if o.strip()]
 
     if args.resume:
         data, _, _ = load_from_zip_file(args.resume, device="cpu")
-        args.obs = "flat" if tuple(data["observation_space"].shape) == (OBS_SIZE,) else "planes"
+        shape = tuple(data["observation_space"].shape)
+        args.obs = next(m for m, s in OBS_SHAPES.items() if s == shape)
 
     run_dir = os.path.join(args.models_dir, args.run)
     snapshot_dir = os.path.join(run_dir, "snapshots")
@@ -120,16 +143,7 @@ def main() -> None:
                                  tensorboard_log=os.path.join(run_dir, "tb"))
         print(f"resumed from {args.resume} ({args.obs} observations) at {model.num_timesteps} steps")
     else:
-        if args.obs == "planes":
-            hidden = [int(x) for x in (args.net_arch or "256").split(",")]
-            policy_kwargs = {
-                "features_extractor_class": QuoridorCNN,
-                "features_extractor_kwargs": {"channels": args.cnn_channels, "blocks": args.cnn_blocks},
-                "net_arch": {"pi": hidden, "vf": hidden},
-            }
-        else:
-            policy_kwargs = {"net_arch": [int(x) for x in (args.net_arch or "256,256").split(",")]}
-
+        policy_kwargs = policy_kwargs_for(args.obs, args.cnn_channels, args.cnn_blocks, args.net_arch)
         model = MaskablePPO(
             "MlpPolicy",
             vec_env,
@@ -145,6 +159,15 @@ def main() -> None:
             device=args.device,
             verbose=1,
         )
+
+        if args.init_policy:
+            source = MaskablePPO.load(args.init_policy, device="cpu")
+            try:
+                model.policy.load_state_dict(source.policy.state_dict())
+            except RuntimeError as e:
+                raise SystemExit(f"--init-policy {args.init_policy} doesn't match this network "
+                                 f"(check --obs/--cnn-*/--net-arch): {e}")
+            print(f"initialised network weights from {args.init_policy}")
 
     n_params = sum(p.numel() for p in model.policy.parameters())
     print(f"{args.obs} observations, {n_params:,} parameters, {args.envs} environments")
@@ -165,6 +188,35 @@ def main() -> None:
                 r = np.array(results)
                 self.logger.record(f"train_vs/{opp}_win_rate", float((r > 0).mean()))
                 self.logger.record(f"train_vs/{opp}_truncated", float((r == 0).mean()))
+
+    class CurriculumCallback(BaseCallback):
+
+        def __init__(self, outcomes: OutcomeLogger, threshold: float, max_depth: int, spec: str):
+            super().__init__()
+            self.outcomes, self.threshold, self.max_depth = outcomes, threshold, max_depth
+            self.mix = parse_opponents(spec)
+
+        def _deepest(self) -> tuple[int, float]:
+            depths = [(int(n[7:]), w) for n, w in self.mix if n.startswith("minimax")]
+            return max(depths) if depths else (0, 0.0)
+
+        def _on_step(self) -> bool:
+            return True
+
+        def _on_rollout_end(self) -> None:
+            depth, weight = self._deepest()
+            self.logger.record("curriculum/max_minimax_depth", depth)
+            if self.threshold <= 0 or depth == 0 or depth >= self.max_depth:
+                return
+            results = self.outcomes.outcomes.get(f"minimax{depth}", [])
+            if len(results) < 100:
+                return
+            rate = float((np.array(results) > 0).mean())
+            if rate >= self.threshold:
+                self.mix.append((f"minimax{depth + 1}", weight))
+                spec = ",".join(f"{n}:{w}" for n, w in self.mix)
+                self.training_env.env_method("set_opponents", spec)
+                print(f"[curriculum @ {self.num_timesteps}] {rate:.0%} vs minimax{depth} -> opponents now {spec}")
 
     class SnapshotCallback(BaseCallback):
         def __init__(self, every: int, keep: int):
@@ -231,8 +283,10 @@ def main() -> None:
                 print(f"[eval] new best ({mean:.0%}) -> {run_dir}/best.zip")
             return True
 
+    outcome_logger = OutcomeLogger()
     callbacks = CallbackList([
-        OutcomeLogger(),
+        outcome_logger,
+        CurriculumCallback(outcome_logger, args.curriculum_threshold, args.curriculum_max_depth, args.opponents),
         SnapshotCallback(args.snapshot_every, args.keep_snapshots),
         CheckpointCallback(max(args.checkpoint_every // args.envs, 1), os.path.join(run_dir, "checkpoints"), "ppo"),
         EvalCallback(args.eval_every, args.eval_games, eval_opponents),

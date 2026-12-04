@@ -111,7 +111,7 @@ def run_headless(players: list[PlayerSpec], args: argparse.Namespace) -> None:
     plies = 0
     for i, rec in enumerate(records):
         swapped = args.swap and i % 2 == 1
-        seat_of = (lambda color: 1 - color) if swapped else (lambda color: color)  # color -> P index
+        seat_of = (lambda color: 1 - color) if swapped else (lambda color: color)
         if rec.winner is None:
             draws += 1
             result = "draw (max plies)"

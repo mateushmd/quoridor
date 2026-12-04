@@ -23,9 +23,12 @@ N_PAWN = len(PAWN_OFFSETS)
 N_ACTIONS = N_PAWN + 2 * W * W
 OBS_SIZE = 2 * N * N + 2 * W * W + 4
 PLANES_SHAPE = (8, N, N)
-OBS_MODES = ("planes", "flat")
+WALLS_SHAPE = (12, N, N)
+OBS_MODES = ("walls", "planes", "flat")
+OBS_SHAPES = {"walls": WALLS_SHAPE, "planes": PLANES_SHAPE, "flat": (OBS_SIZE,)}
 
 MAX_DIST = 20.0
+MAX_WALL_EFFECT = 10.0
 
 def _flip_cell_y(y: int, player_i: int) -> int:
     return y if player_i == 0 else N - 1 - y
@@ -35,10 +38,39 @@ def _flip_anchor_y(y: int, player_i: int) -> int:
     return y if player_i == 0 else N - y
 
 
-def encode_observation(game: Quoridor, player_i: int, mode: str = "planes") -> np.ndarray:
+def encode_observation(game: Quoridor, player_i: int, mode: str = "walls",
+                       mask: np.ndarray | None = None) -> np.ndarray:
+    if mode == "walls":
+        return encode_wall_planes(game, player_i, mask)
     if mode == "planes":
         return encode_planes(game, player_i)
     return encode_flat(game, player_i)
+
+
+def encode_wall_planes(game: Quoridor, player_i: int, mask: np.ndarray | None = None) -> np.ndarray:
+    obs = np.zeros(WALLS_SHAPE, dtype=np.float32)
+    obs[:8] = encode_planes(game, player_i)
+    if game.get_state() != Result.PLAYING or game.get_turn() != player_i:
+        return obs
+
+    if mask is None:
+        mask = legal_action_mask(game)
+    indices = np.flatnonzero(mask[N_PAWN:])
+    walls: list[tuple[Vec2, bool]] = []
+    for k in indices:
+        horizontal = k < W * W
+        r = k % (W * W)
+        walls.append((Vec2(r % W + 1, _flip_anchor_y(r // W + 1, player_i)), bool(horizontal)))
+
+    opp_effect = game.wall_effects(walls, 1 - player_i)
+    my_effect = game.wall_effects(walls, player_i)
+    for k, d_opp, d_me in zip(indices, opp_effect, my_effect):
+        horizontal = k < W * W
+        r = k % (W * W)
+        row, col = r // W, r % W
+        obs[8 + (0 if horizontal else 1), row, col] = min(d_opp, MAX_WALL_EFFECT) / MAX_WALL_EFFECT
+        obs[10 + (0 if horizontal else 1), row, col] = min(d_me, MAX_WALL_EFFECT) / MAX_WALL_EFFECT
+    return obs
 
 
 def encode_planes(game: Quoridor, player_i: int) -> np.ndarray:
@@ -65,7 +97,11 @@ def encode_planes(game: Quoridor, player_i: int) -> np.ndarray:
 
 
 def obs_mode_of(model: Any) -> str:
-    return "flat" if tuple(model.observation_space.shape) == (OBS_SIZE,) else "planes"
+    shape = tuple(model.observation_space.shape)
+    for mode, s in OBS_SHAPES.items():
+        if s == shape:
+            return mode
+    raise ValueError(f"unknown observation shape {shape}")
 
 
 def encode_flat(game: Quoridor, player_i: int) -> np.ndarray:
@@ -113,6 +149,15 @@ def legal_action_mask(game: Quoridor) -> np.ndarray:
     return mask
 
 
+def encode_action(game: Quoridor, action: ai.Action) -> int:
+    player_i = game.get_turn()
+    if action[0] == "move":
+        target, pos = action[2], game.player_positions[player_i]
+        sign = 1 if player_i == 0 else -1
+        return PAWN_OFFSETS.index((target.x - pos.x, (target.y - pos.y) * sign))
+    return wall_to_index(action[1], action[2], player_i)
+
+
 def decode_action(game: Quoridor, index: int) -> ai.Action:
     player_i = game.get_turn()
 
@@ -140,7 +185,6 @@ def random_action(game: Quoridor, rng: random.Random, move_prob: float = 0.5) ->
 
 
 def greedy_action(game: Quoridor) -> ai.Action:
-    """Never places walls; steps along its shortest path (jumps if that's shorter)."""
     me = game.get_turn()
     best: ai.Action | None = None
     best_dist = 1 << 30
@@ -169,14 +213,13 @@ def load_model(path: str) -> Any:
 
 
 def ppo_action(game: Quoridor, model: Any, deterministic: bool = True) -> ai.Action:
-    obs = encode_observation(game, game.get_turn(), obs_mode_of(model))
     mask = legal_action_mask(game)
+    obs = encode_observation(game, game.get_turn(), obs_mode_of(model), mask)
     index, _ = model.predict(obs, action_masks=mask, deterministic=deterministic)
     return decode_action(game, int(index))
 
 
 def parse_opponents(spec: str) -> list[tuple[str, float]]:
-    """'self:0.6,greedy:0.2,minimax1:0.2' -> [('self', 0.6), ...]"""
     result: list[tuple[str, float]] = []
     for part in spec.split(","):
         part = part.strip()
@@ -202,15 +245,15 @@ class QuoridorEnv(gym.Env[np.ndarray, int]):
         max_plies: int = 200,
         agent_side: int | None = None,
         seed: int | None = None,
-        obs_mode: str = "planes",
-        scripted_epsilon: float = 0.1,
+        obs_mode: str = "walls",
+        scripted_epsilon: float = 0.0,
+        opening_plies: int = 0,
     ):
         super().__init__()
         if obs_mode not in OBS_MODES:
             raise ValueError(f"obs_mode must be one of {OBS_MODES}")
         self.obs_mode = obs_mode
-        shape = PLANES_SHAPE if obs_mode == "planes" else (OBS_SIZE,)
-        self.observation_space = gym.spaces.Box(0.0, 1.0, shape=shape, dtype=np.float32)
+        self.observation_space = gym.spaces.Box(0.0, 1.0, shape=OBS_SHAPES[obs_mode], dtype=np.float32)
         self.action_space = gym.spaces.Discrete(N_ACTIONS)
 
         self.opponents = parse_opponents(opponents)
@@ -220,6 +263,7 @@ class QuoridorEnv(gym.Env[np.ndarray, int]):
         self.max_plies = max_plies
         self.fixed_side = agent_side
         self.scripted_epsilon = scripted_epsilon
+        self.opening_plies = opening_plies
 
         self.rng = random.Random(seed)
         self.game = Quoridor()
@@ -237,7 +281,7 @@ class QuoridorEnv(gym.Env[np.ndarray, int]):
         if self.opponent_name == "self":
             snapshots = self._snapshots()
             if not snapshots:
-                self.opponent_name = "random"  # nothing saved yet
+                self.opponent_name = "self_warmup"
                 return
             if len(snapshots) == 1 or self.rng.random() < self.latest_snapshot_prob:
                 path = snapshots[-1]
@@ -256,7 +300,7 @@ class QuoridorEnv(gym.Env[np.ndarray, int]):
         name = self.opponent_name
         if name == "self":
             return ppo_action(self.game, self.opponent_model, deterministic=False)
-        if name != "random" and self.rng.random() < self.scripted_epsilon:
+        if name not in ("random", "self_warmup") and self.rng.random() < self.scripted_epsilon:
             return random_action(self.game, self.rng, move_prob=0.7)
         if name == "greedy":
             return greedy_action(self.game)
@@ -265,6 +309,9 @@ class QuoridorEnv(gym.Env[np.ndarray, int]):
             assert action is not None
             return action
         return random_action(self.game, self.rng)
+
+    def set_opponents(self, spec: str) -> None:
+        self.opponents = parse_opponents(spec)
 
     def _play_opponent(self) -> None:
         if self.game.get_state() == Result.PLAYING:
@@ -293,17 +340,20 @@ class QuoridorEnv(gym.Env[np.ndarray, int]):
         self.agent = self.fixed_side if self.fixed_side is not None else self.rng.randrange(2)
         self._pick_opponent()
 
-        if self.agent == 1:
+        for _ in range(self.rng.randint(0, self.opening_plies) if self.opening_plies else 0):
+            _ = self.game.move(self.rng.randrange(len(self.game.legal_moves_view())))
+
+        if self.game.get_turn() != self.agent:
             self._play_opponent()
 
-        return encode_observation(self.game, self.agent, self.obs_mode), self._info()
+        return self._obs(), self._info()
 
     def step(self, action: int):
         before = self._potential()
 
         if not self._mask()[int(action)]:
             info = self._info() | {"outcome": -1.0, "illegal": True}
-            return encode_observation(self.game, self.agent, self.obs_mode), -1.0, True, False, info
+            return self._obs(), -1.0, True, False, info
 
         _ = ai.apply_action(self.game, decode_action(self.game, int(action)))
         self._play_opponent()
@@ -319,7 +369,11 @@ class QuoridorEnv(gym.Env[np.ndarray, int]):
         if terminated or truncated:
             info["outcome"] = self._outcome()
 
-        return encode_observation(self.game, self.agent, self.obs_mode), reward, terminated, truncated, info
+        return self._obs(), reward, terminated, truncated, info
+
+    def _obs(self) -> np.ndarray:
+        mask = self._mask() if self.obs_mode == "walls" and self.game.get_turn() == self.agent else None
+        return encode_observation(self.game, self.agent, self.obs_mode, mask)
 
     def _mask(self) -> np.ndarray:
         key = (id(self.game), self.game.get_ply())

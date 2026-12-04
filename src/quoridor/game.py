@@ -8,8 +8,6 @@ from quoridor.vec2 import Vec2
 
 BOARD_DIM = Vec2(9, 9)
 
-# Dumb and lazy function
-# Returns a list with vectors for lateral movement in the perspective of the original offset
 def lateral_movements(vec: Vec2) -> list[Vec2]:
     if vec.x != 0:
         return [Vec2(0, 1), Vec2(0, -1)]
@@ -146,7 +144,6 @@ class Quoridor:
         self._position_counts[key] = self._position_counts.get(key, 0) + delta
 
     def position_repetitions(self) -> int:
-        """How many times the current position has occurred (1 = first time)."""
         return self._position_counts.get(self.position_key(), 0)
 
     def _update_turn(self):
@@ -166,7 +163,6 @@ class Quoridor:
         return self._goals[player_i]
 
     def get_ply(self) -> int:
-        """Number of actions played so far."""
         return len(self._history)
 
     def get_walls_left(self, player_i: int) -> int:
@@ -180,6 +176,32 @@ class Quoridor:
 
     def in_bounds(self, cell: Vec2) -> bool:
         return 0 <= cell.x < self._dim.x and 0 <= cell.y < self._dim.y
+
+    def wall_effects(self, walls: list[tuple[Vec2, bool]], player_i: int) -> list[int]:
+        pos = self.player_positions[player_i]
+        goal = self._goals[player_i]
+        to_goal = self.graph.distance_map(goal)
+        from_pawn = self.graph.bfs_distances([(pos.x, pos.y)])
+        best = to_goal[pos.y][pos.x]
+
+        def on_shortest_path(a: Vec2, b: Vec2) -> bool:
+            fa, fb = from_pawn[a.y][a.x], from_pawn[b.y][b.x]
+            ga, gb = to_goal[a.y][a.x], to_goal[b.y][b.x]
+            return (fa >= 0 and gb >= 0 and fa + 1 + gb == best) or (fb >= 0 and ga >= 0 and fb + 1 + ga == best)
+
+        effects: list[int] = []
+        for anchor, horizontal in walls:
+            edges = self._wall_edges(anchor, horizontal)
+            if not any(on_shortest_path(a, b) for a, b in edges):
+                effects.append(0)
+                continue
+            for a, b in edges:
+                _ = self.graph.set_edge(a, b, False)
+            d = self.graph.distance_to_row(pos, goal)
+            for a, b in edges:
+                _ = self.graph.set_edge(a, b, True)
+            effects.append((d if d is not None else best) - best)
+        return effects
 
     def legal_walls(self) -> list[tuple[Vec2, bool]]:
         player_i = int(self._turn)
