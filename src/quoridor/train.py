@@ -258,7 +258,8 @@ def main() -> None:
                 opp = opponent_spec(name)
                 for i in range(self.games):
                     specs = (me, opp) if i % 2 == 0 else (opp, me)
-                    tasks.append(MatchTask(specs, args.max_plies, args.eval_opening_plies, seed=i // 2))
+                    tasks.append(MatchTask(specs, args.max_plies, args.eval_opening_plies,
+                                           seed=self.num_timesteps * 1000 + i // 2))
             records = eval_pool.map(play_specs, tasks)
 
             rates = []
