@@ -184,6 +184,20 @@ def random_action(game: Quoridor, rng: random.Random, move_prob: float = 0.5) ->
     return decode_action(game, int(rng.choice(list(walls))))
 
 
+def blocker_action(game: Quoridor, threshold: int = 2) -> ai.Action:
+    me = game.get_turn()
+    opp = 1 - me
+    if game.get_walls_left(me) > 0 and ai.distance(game, opp) <= threshold:
+        walls = game.legal_walls()
+        if walls:
+            gains = [o - s for o, s in zip(game.wall_effects(walls, opp), game.wall_effects(walls, me))]
+            best = max(range(len(walls)), key=gains.__getitem__)
+            if gains[best] > 0:
+                anchor, horizontal = walls[best]
+                return ("wall", anchor, horizontal)
+    return greedy_action(game)
+
+
 def greedy_action(game: Quoridor) -> ai.Action:
     me = game.get_turn()
     best: ai.Action | None = None
@@ -226,8 +240,8 @@ def parse_opponents(spec: str) -> list[tuple[str, float]]:
         if not part:
             continue
         name, _, weight = part.partition(":")
-        if name not in ("self", "greedy", "random") and not (name.startswith("minimax") and name[7:].isdigit()):
-            raise ValueError(f"unknown opponent '{name}' (use self, greedy, random or minimaxN)")
+        if name not in ("self", "greedy", "random", "blocker") and not (name.startswith("minimax") and name[7:].isdigit()):
+            raise ValueError(f"unknown opponent '{name}' (use self, greedy, blocker, random or minimaxN)")
         result.append((name, float(weight) if weight else 1.0))
     if not result:
         raise ValueError("no opponents given")
@@ -302,6 +316,8 @@ class QuoridorEnv(gym.Env[np.ndarray, int]):
             return ppo_action(self.game, self.opponent_model, deterministic=False)
         if name not in ("random", "self_warmup") and self.rng.random() < self.scripted_epsilon:
             return random_action(self.game, self.rng, move_prob=0.7)
+        if name == "blocker":
+            return blocker_action(self.game)
         if name == "greedy":
             return greedy_action(self.game)
         if name.startswith("minimax"):

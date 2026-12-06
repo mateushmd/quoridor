@@ -6,12 +6,12 @@ from dataclasses import dataclass
 from typing import Callable
 
 from quoridor import ai
-from quoridor.env import greedy_action, load_model, ppo_action, random_action
+from quoridor.env import blocker_action, greedy_action, load_model, ppo_action, random_action
 from quoridor.game import Quoridor, Result
 
 Agent = Callable[[Quoridor], ai.Action]
 
-AI_KINDS = ("minimax", "ppo", "greedy", "random")
+AI_KINDS = ("minimax", "ppo", "greedy", "blocker", "random")
 KINDS = ("human",) + AI_KINDS
 
 
@@ -41,6 +41,8 @@ def choose_action(spec: PlayerSpec, game: Quoridor) -> ai.Action:
         action = ppo_action(game, load_model(spec.model), spec.deterministic)
     elif spec.kind == "greedy":
         action = greedy_action(game)
+    elif spec.kind == "blocker":
+        action = blocker_action(game)
     elif spec.kind == "random":
         action = random_action(game, _rng)
     else:

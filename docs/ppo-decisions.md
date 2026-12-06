@@ -5,6 +5,7 @@ Maintained with the `ppo-decision-log` skill. Numbers are tagged *measured* (wit
 *user-reported* or *estimated*.
 
 ## Current status
+- **Final model: `models/ppo3b/final.zip`** (D-024, 2026-12-06). 100-game arena: **minimax depth 3 87% wins (10% losses, 3% draws), depth 2 95% (0% losses), depth 1 100%.**
 - **Run 1** (flat input, MLP, 2M steps) is done. It beats random (90–100%). Against greedy it wins only as white, always with the same 39-ply line. It never beats minimax depth 1 (0/40). Models are in `models/ppo/`.
 - **Run 2** (board planes, CNN, minimax opponents) finished 5M steps. It wins 42–67% against greedy and minimax depth 1, and **0% against minimax depth 2** (measured, arena with random openings). Models are in `models/ppo2/ppo2/` (nested copy).
 - **Root cause found:** 89% of PPO's walls don't lengthen the opponent's path (+0.11 per wall, against +1.00 for minimax depth 2, measured). Training win rates of about 95% came mostly from the training opponents' random blunders (D-011).
@@ -22,9 +23,52 @@ Maintained with the `ppo-decision-log` skill. Numbers are tagged *measured* (wit
 | Run | Dates | Setup (decisions) | Steps | Result | Model files |
 |-----|-------|-------------------|-------|--------|-------------|
 | 1 | 2026-12-03 | D-001 to D-008 | 2M | random 90–100%, greedy 50% (white only), minimax depth 1 0% | `models/ppo/best.zip`, `final.zip` |
-| 3b | 2026-12-05 (planned) | D-023 (fine-tune of run 3) | planned 600k | pending | `models/ppo3b/` |
+| 3b | 2026-12-05 to 2026-12-06 | D-023 (fine-tune of run 3) | 600k | **arena (100 games): minimax depth 3 87%, depth 2 95%, depth 1 100%** (final model, D-024) | `models/ppo3b/final.zip` (use this; `best.zip` is almost the same point) |
 | 3 | 2026-12-04 to 2026-12-05 | D-001 to D-005, D-008, D-012 to D-016, D-020, D-022 | about 1.5M | arena (100 games): minimax depth 1 100%, depth 2 76%, depth 3 54% (30% losses, 16% draws) | `models/ppo3/best.zip` (about 1.2M steps), `final.zip` (1.5M) |
 | 2 | 2026-12-03 to 2026-12-04 | D-001 to D-005, D-008, D-010 to D-014 | 5M | greedy 46–67%, minimax depth 1 42–67%, minimax depth 2 0% (arena, deterministic) | `models/ppo2/ppo2/best.zip` (1.2M steps), `final.zip` |
+
+### Run 3b notes
+- **Command:** `python -m quoridor.train --run ppo3b --init-policy models/ppo3/final.zip --timesteps 600000 --envs 6 --lr 1e-4 --opponents self:0.3,greedy:0.05,minimax1:0.05,minimax2:0.3,minimax3:0.3 --curriculum-threshold 0`
+- **Speed:** about 19 steps/s (TensorBoard; the user saw about 15 early on). It took about 9 h and finished 2026-12-06 00:00.
+- **Curves** (*measured*, TensorBoard `models/ppo3b/tb/ppo_1`):
+  - `train_vs/minimax3_win_rate`: 0.43–0.54 → **0.79**, still rising at the end.
+  - `train_vs/minimax2_win_rate`: 0.82–0.92. Depth 1 and greedy: 0.92–0.97.
+  - `eval/win_rate_minimax3`: 0.17 (100k) → 0.83 (200k) → 0.67 → 0.83 → 0.83 → **0.92** (600k).
+  - `eval/win_rate_minimax2`: 0.83 → 1.00. `eval/win_rate_minimax1` and greedy: about 1.00.
+  - `approx_kl` 0.021 → 0.002, entropy about −0.4, `explained_variance` about 0.65. No dip at the start (lower learning rate).
+  - Unknown whether this run already had the D-012 seed fix. Without it, `eval/` replays 6 fixed openings, the same ones on which run 3 scored 17%.
+- **Arena, 2026-12-06** (*measured* on the PC, `models/logs/arena_ppo3b.txt`):
+  - Command: `nix-shell --run 'for d in 3 2 1; do python -m quoridor --ppo=1 --minimax=2 --depth $d --model models/ppo3b/final.zip --headless --games 100 --swap --opening-plies 4 --jobs 6 | tail -5; done'`
+  - It uses the same 100 openings and color order as run 3's arena (`seed=i`), so the comparison is paired.
+
+  | vs | run 3 wins/losses/draws | **run 3b wins/losses/draws** | 3b average length |
+  |---|---|---|---|
+  | minimax depth 1 | 100/0/0 | **100/0/0** | 44.6 plies |
+  | minimax depth 2 | 76/17/7 | **95/0/5** | 55.7 plies |
+  | minimax depth 3 | 54/30/16 | **87/10/3** | 79.0 plies |
+
+  - The ms/move numbers are again not usable (6 parallel workers compete for the cores).
+- **Decision:** `ppo3b` (D-024).
+- **Speed, 2026-12-06** (*measured* on the laptop with nothing else running, `--jobs 1`, 10 games against depth 3, `--swap --opening-plies 4`):
+  - PPO **3.7 ms/move**, including the mask, the wall planes and the network's forward pass.
+  - Minimax depth 3 **240.2 ms/move**, about 65× slower.
+  - Results: 8 PPO wins, 1 loss, 1 draw at 200 plies. Average length 86.8 plies. Consistent with the 100-game arena.
+- **Wall quality, 2026-12-06** (*measured* on the laptop with the same script and the same 16 openings as run 2's check; deterministic PPO; the effect is measured right after each wall):
+
+  | | Run 2 vs depth 2 | **3b vs depth 2** | **3b vs depth 3** |
+  |---|---|---|---|
+  | PPO wins (of 16) | 0 | 15 | 13 |
+  | PPO walls per game | 3.3 | **10.0** (all of them) | 10.0 |
+  | Opponent path added per PPO wall | +0.11 | **+2.30** | +2.25 |
+  | PPO walls that don't lengthen the opponent's path | 89% | **22%** | 22% |
+  | Own path added per PPO wall | +0.04 | +0.00 | +0.00 |
+  | First PPO wall (median ply) | 5.5 | 7 | 7 |
+  | Minimax walls per game / path added per wall | 0.4 / +1.00 | 2.2 / +0.86 | 9.1 / +1.69 |
+
+  - About 23 extra steps for the opponent per game (10 walls × +2.3), and it never blocks its own path.
+  - It walls early and uses all 10 walls. A wall counted as "useless" here may still set up a later one, since the metric measures only the immediate effect.
+  - PPO's numbers are identical against depth 2 and 3, probably because it places most walls in the opening, before the two depths play differently.
+  - This is the mechanism behind the improvement: run 2's failure (D-015) is fixed.
 
 ### Run 3 notes
 - **Pipeline** (on the PC):
@@ -432,11 +476,60 @@ Maintained with the `ppo-decision-log` skill. Numbers are tagged *measured* (wit
   - Depth-3 opponents make training slow, so check the fps early and lower `--timesteps` if needed.
   - Choose between `ppo3` and `ppo3b` with an arena against depth 3.
 
+### D-024: Final model is `ppo3b/final.zip`
+- **Date:** 2026-12-06
+- **Status:** accepted
+- **Context:**
+  - The user had to commit to a result after night 1 (D-023).
+- **Decision:**
+  - Use `models/ppo3b/final.zip` for the report and the comparison with minimax.
+- **Evidence** (*measured*, paired 100-game arenas on identical openings):
+  - Against depth 3: 87% wins against `ppo3`'s 54%.
+  - Against depth 2: 95% against 76%, with 0 losses.
+  - The difference is far beyond the roughly ±10-point uncertainty.
+- **Consequences:**
+  - The report's PPO agent is "PPO with an imitation start" (D-020), using wall-effect planes (D-015) and fine-tuned against depth 3 (D-023).
+  - Speed measured (2026-12-06): PPO 3.7 ms/move against 240 ms for minimax depth 3 (Run 3b notes).
+  - Wall quality measured (2026-12-06): +2.30 opponent steps per wall, 22% useless, against run 2's +0.11 and 89% (Run 3b notes).
+
+### D-025: Fine-tune against a human-like "blocker" (`ppo3c`), shaping off
+- **Date:** 2026-12-06
+- **Status:** accepted (attempt). `ppo3b` stays the final model unless `ppo3c` wins the arena comparison.
+- **Context:**
+  - A human beat `ppo3b` by running and keeping walls in reserve for blocking near PPO's goal (see the analysed game under Open questions).
+  - PPO's value estimate collapses when it has no walls left and the opponent still has many, then it wastes walls and wanders.
+- **Decision:**
+  - A new opponent `blocker` (`env.blocker_action`): it walks like greedy, but when the opponent is ≤2 steps from its goal, it places the legal wall with the largest (opponent path gain − own path gain).
+  - Fine-tune from `ppo3b/final.zip` with `--shaping 0` (so walls are no longer rewarded for their own sake, as in D-018), `--lr 1e-4`, 300k steps.
+  - Opponents `self:0.3,blocker:0.35,minimax2:0.15,minimax3:0.15,greedy:0.05`.
+- **Alternatives considered:**
+  - A "win within 2 moves" check at play time: about 15 minutes of code, but not pure PPO.
+  - Keep `ppo3b` and report the weakness.
+- **Consequences:**
+  - Risk: it gets weaker against minimax, or 300k steps aren't enough.
+  - Decide by arena: `ppo3c` replaces `ppo3b` only if it stays close to 87% against depth 3 and clearly beats `ppo3b`'s result against the blocker.
+  - Switching shaping off changes what the value head has to predict, so expect a small adjustment phase at the start.
+
 ## Corrections
 
 > **Correction (2026-12-03):** I first said a 50% win rate against greedy is the baseline because white wins a pure race. That's wrong. In a straight race up the middle column, the pawn that steps next to the other gets jumped over, and that is white. So **black** wins a pure race. Arena logs had already shown minimax depth 1 losing to greedy as white and winning as black. Run 1's 50% means it found a winning line as white, not that it's just racing.
 
 ## Open questions
+- **Exploitability (2026-12-06, *user-reported*):** the user beat `ppo3b` easily in the UI by playing greedily (running). PPO often shuffled between 2 squares for 3–4 moves before moving on. Hypotheses, none tested yet:
+  1. PPO exploits minimax's repetition penalty (`REPETITION_SCORE = -30` in `ai.py`): minimax avoids repeated positions, so waiting forces it to deviate. This fits the 200-ply draws against depth 3.
+  2. It waits at the face-off to avoid giving the opponent a jump.
+  3. It overfit to the greedy bot's deterministic route.
+  4. It has no move history in its input.
+  - Proposed checks: arena against depth 3 with the repetition penalty off, and against a greedy runner that breaks ties randomly. If confirmed, report it as a limitation: the training opponents were exploited rather than the game mastered.
+  - **Game analysed (2026-12-06, *measured* replay of a human game; the user played white, `ppo3b` black):**
+    - Record: `1. e2 e8 2. e3 e7 3. e4 e6 4. e5 e4 5. e6 d8h 6. e7 e3 7. e8 b8h 8. d8 a6v 9. c8 a8v 10. b8 b7v 11. b7 e2 12. e1h h8h 13. b6 b5h 14. c6 f8h 15. d6 c4v 16. d5 c2v 17. d4 d2 18. c1h e2 19. e4 f2 20. f2v f3 21. e3h f2 22. f4 f3 23. g4 f2 24. g3 e2 25. g2 d2 26. g1 d3 27. f1 d4 28. e1 e4 29. d1 f4 30. c1 e4 31. b1 f4 32. b2 e4 33. b3 e5 34. b4 f5 35. b5 f6 36. a5 f5 37. a6 f4 38. a7 e4 39. a8 f4 40. a9`
+    - The model reproduces every black move deterministically, so the replay is faithful.
+    - Moves 1–11: strong play, including the face-off jump and walls that lengthen white's path from 3 to 8. After `11… e2` black's path is 1 and white's is 7.
+    - After `12. e1h` black's path is 2, but its value estimate flips from +0.75 to −0.83. It then spends all 5 remaining walls (moves 12–16, white's path 7 → 15) instead of walking 2 steps to win.
+    - From move 17 on, with 0 walls against white's 6, its value stays at −1.1 to −1.7. It shuffles (`f2/f3`, `e4/f4`), and at moves 33–35 it walks away from its goal while white runs.
+    - **Diagnosis:** a value misjudgment outside its training distribution. Against minimax, "opponent has many walls, I have none" really is a likely loss, but this human didn't use their walls. With a pessimistic value, the shaping reward (D-004) makes wall spending attractive. In states it considers lost, the policy is poorly trained, so it wanders.
+    - Hypothesis 1 (repetition exploit) isn't needed to explain this game. Hypotheses 3/4 may still contribute.
+    - Possible fixes (not done, deadline): more varied opponents (runners that hold walls, random wallers), fading out the shaping (D-018), or a "win within 2 moves" check at play time (not pure PPO).
 - Does run 3 beat minimax depth 2, and does the curriculum ever add depth 3?
 - Would recording depth 3 games (much slower than depth 2) improve the imitation start?
 - Does the assignment require PPO to beat minimax, or only a measured comparison? The user should check with their instructor.

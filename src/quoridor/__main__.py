@@ -10,6 +10,7 @@ from pygame.typing import Point
 from quoridor import ai
 from quoridor.game import Quoridor, Result
 from quoridor.players import AI_KINDS, KINDS, MatchTask, PlayerSpec, choose_action, play_specs
+from quoridor.notation import action_notation, game_record
 from quoridor.vec2 import Vec2
 
 CELLS_PER_ROW: int = 9
@@ -32,6 +33,7 @@ origin_mouse_right: None | Vec2 = None
 
 running = True
 announced_result = False
+move_log: list[str] = []
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -168,6 +170,12 @@ def main(argv: list[str] | None = None):
             ai_pool.terminate()
         pygame.quit()
 
+def record(action: tuple, player: int) -> None:
+    text = action_notation(action)
+    move_log.append(text)
+    color = "white" if player == 0 else "black"
+    print(f"{len(move_log):3d}. {color:5s} ({PLAYERS[player].label()}): {text}")
+
 def update_ai() -> None:
     global ai_job
 
@@ -183,8 +191,9 @@ def update_ai() -> None:
     action = ai_job.get()
     ai_job = None
     pygame.display.set_caption(caption())
-    print(f'P{game.get_turn() + 1} {PLAYERS[game.get_turn()].label()}: {action}')
-    _ = ai.apply_action(game, action)
+    player = game.get_turn()
+    if ai.apply_action(game, action):
+        record(action, player)
 
 def update():
     global running, wait_flag, origin_mouse_right, announced_result
@@ -198,6 +207,7 @@ def update():
             announced_result = True
             winner = "WHITE (red)" if game.get_state() == Result.WHITE else "BLACK (blue)"
             print(f"{winner} WON!")
+            print(f"Game record: {game_record(move_log)}")
             pygame.display.set_caption(caption(f"{winner} won"))
         return
 
@@ -216,7 +226,10 @@ def update():
 
     if (not wait_flag and move):
         if cell in legal_moves:
-            game.move(legal_moves.index(cell))
+            index = legal_moves.index(cell)
+            player = game.get_turn()
+            if game.move(index):
+                record(("move", index, cell), player)
     elif place_wall:
         if origin_mouse_right is None and game.in_bounds(cell):
             origin_mouse_right = cell
@@ -226,7 +239,9 @@ def update():
     if not place_wall and origin_mouse_right is not None:
         wall = wall_from_drag(game, origin_mouse_right, cell)
         if wall is not None:
-            _ = game.place_wall(*wall)
+            player = game.get_turn()
+            if game.place_wall(*wall):
+                record(("wall", wall[0], wall[1]), player)
         origin_mouse_right = None
 
 def render():
